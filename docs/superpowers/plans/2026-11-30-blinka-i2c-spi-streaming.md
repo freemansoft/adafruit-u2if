@@ -568,11 +568,26 @@ Record the before/after numbers for the PR description.
   | SPI | 384, median 107 ms | 193, median 151.8 ms | 192, median 13.2 ms | 385 of 385 | none |
 
   - NeoPixel time is set by `neopixel_write`'s fixed 0.1 s sleep, as on `main`.
+- **On the v0.6.0 release UF2 (branch `eb307a6`, 2026-12-02).** Same Pico Explorer Base. The firmware reports version 0.6.0, and so may the SDK 2.2.0 build, so it was identified by serial throughput: about 270 KB/s, against about 780 KB/s on the 2.2.0 build.
+  - **Step 0:** bare `busio.SPI.write()` at 24 MHz, median of 3.
+
+    |   Bytes |     `main` | This branch | Speed-up |
+    | ------: | ---------: | ----------: | -------: |
+    |     192 |     8.0 ms |      8.0 ms |  same (HID) |
+    |     256 |    10.0 ms |      4.0 ms |     2.5× |
+    |   1,024 |    34.0 ms |      7.0 ms |     4.9× |
+    |   8,000 |   274.0 ms |     33.0 ms |     8.3× |
+    |  32,768 | 1,128.0 ms |    125.8 ms |     9.0× |
+    | 115,200 | 4,022.2 ms |    431.9 ms |     9.3× |
+
+  - **Step 5, failed write:** the exception reached the caller after 0.04 s. A restarted script streamed 2 of 2 full frames, at 443 ms and 428 ms.
+  - **Step 4, no pyserial:** one warning; full frames took 4.09, 4.14 and 3.99 s over HID.
+  - **Step 7, mixed use, 30 s:** 78 NeoPixel writes, plus 79 of 79 streams completed (40 full frames at a median of 452 ms, and 39 writes of 8,000 B). No errors.
+  - **So Phase 1 works on the release firmware with no firmware change.** The SDK 2.2.0 build (adafruit/u2if#23) triples the gain, but isn't required.
 - **Not yet run:**
   - Step 1's before/after timing on `main`.
   - Step 2 (I2C), which needs an I2C device. The I2C code is unchanged.
   - NeoPixel with a real strip.
-  - The same Blinka timings on the release UF2.
 
 **`adafruit_rgb_display` on the Pico Explorer Base's LCD (tested 2026-12-02).** This isn't caused by Phase 1; `main` has the same problem.
 
