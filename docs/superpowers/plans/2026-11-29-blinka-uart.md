@@ -1,0 +1,457 @@
+# u2if UART for Blinka Implementation Plan
+
+> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
+
+**Goal:** Make `busio.UART` work in Adafruit Blinka on RP2040 boards running u2if firmware (adafruit/u2if#21).
+
+**Architecture:** The u2if firmware already bridges UART0/UART1 over HID commands `0x50–0x53` (UART1 at `+0x70`), and this repo's `machine.UART` already uses them. Blinka has no UART backend for u2if, so `busio.UART` falls through to `from machine import UART` and fails. The work is:
+
+1. **Firmware (this repo):** small, backward-compatible fixes (frame format, real deinit, overrun reporting, a status command) and a version bump to 0.7.0.
+2. **Blinka (fork of adafruit/Adafruit_Blinka):** a `rp2040_u2if/uart.py` backend, helper methods in `rp2040_u2if.py`, a single hook in `busio.UART.__init__`, and `TX`/`RX` board aliases.
+
+**Tech Stack:** C++ / Pico SDK 2.2.0 / TinyUSB HID (firmware); Python 3, hidapi, pytest (Blinka and this repo's host library).
+
+---
+
+## Background facts (verified by reading code on 2026-11-29)
+
+- Every u2if exchange is host-initiated: the host writes a 64-byte HID report and reads one 64-byte response. Input is **polled**. The firmware buffers input between polls (UART: 512-byte queue per port; GPIO edges: 60-event buffer fetched with `GPIO_GET_IRQ`), but nothing pushes input to the host. See "Non-goals".
+- Both host libraries pad reports with zeros to 64 bytes (`source/machine/u2if.py:59`, Blinka `rp2040_u2if.py` `_hid_xfer`). So **new trailing fields where 0 means "default" are backward compatible**.
+- UART pins are fixed per board in `firmware/source/board_config.h.in`:
+
+  | Firmware `BOARD` | Blinka board id | UART index → (TX, RX) |
+  |---|---|---|
+  | PICO | `PICO_U2IF` | 0 → (GP0, GP1), 1 → (GP8, GP9) |
+  | FEATHER, FEATHER_EPD, FEATHER_RFM, FEATHER_CAN | `FEATHER_*_U2IF` | 0 → (GP0, GP1) |
+  | ITSYBITSY | `ITSYBITSY_U2IF` | 0 → (GP0, GP1) |
+  | KB2040 | `KB2040_U2IF` | 0 → (GP0, GP1) |
+  | QTPY | `QTPY_U2IF` | 1 → (GP20, GP5) |
+  | QT2040_TRINKEY | `QT2040_TRINKEY_U2IF` | 0 → (GP1, GP2) |
+  | (none) | `MACROPAD_U2IF`, `RP2040_ONE_U2IF`, `RADXA_X4_U2IF` | no UART in this firmware: raise `NotImplementedError` |
+
+- Blinka's `busio.UART` converts parity before calling the backend: `UART.Parity.EVEN → 0`, `UART.Parity.ODD → 1`, `None → None` (MicroPython convention). The Pico SDK enum is `UART_PARITY_NONE=0, EVEN=1, ODD=2`. **These differ; translate carefully.**
+- Toolchain on this Mac: `arm-none-eabi-gcc` and `cmake` are installed. `nproc` is not, so `firmware/build-all.sh` fails on macOS as written.
+
+## Wire protocol v2 (UART part only)
+
+Unchanged commands keep their layout. Changes are additive.
+
+```
+UARTn_INIT    0x50 / 0xC0
+  request : | ID | MODE (unused) | BAUD[4] LE | DATA_BITS | PARITY | STOP_BITS |
+            DATA_BITS 0 => 8, else 5..8
+            PARITY    0 = none, 1 = even, 2 = odd   (Pico SDK enum)
+            STOP_BITS 0 => 1, else 1..2
+  response: | ID | OK/NOK | ACTUAL_BAUD[4] LE |     (NOK on invalid fields)
+            Init also empties the RX queue and clears status flags.
+
+UARTn_DEINIT  0x51 / 0xC1   now really deinitializes (see Task 4)
+UARTn_WRITE   0x52 / 0xC2   unchanged: | ID | N (<=62) | PAYLOAD |
+UARTn_READ    0x53 / 0xC3   unchanged: response | ID | OK | N (<=61) | PAYLOAD |
+
+UARTn_STATUS  0x54 / 0xC4   NEW
+  request : | ID |
+  response: | ID | OK | RX_LEVEL[2] LE | FLAGS |
+            FLAGS bit0 = hardware RX overrun since last STATUS
+            FLAGS bit1 = RX queue was full since last STATUS
+            Reading STATUS clears FLAGS.
+```
+
+Firmware 0.6.x answers `NOT_CONCERNED` to `STATUS` and ignores the format bytes. Hosts detect support with `SYS_GET_VN` (0x12) ≥ 0.7.0.
+
+## Non-goals
+
+- **Push or interrupt delivery of input.** The host `read_hid` in this repo drops reports whose ID doesn't match (`source/machine/u2if.py:69`), and Blinka reads exactly one response per request. Unsolicited input reports would need a host reader thread in both libraries. Polling is enough for UART at ≤115200 baud.
+- A combined "poll everything" command for several inputs at once (UART0 + UART1 + GPIO IRQs). Possible later; see Part C.
+- Hardware flow control (RTS/CTS), runtime pin remapping, adding UART to boards that lack it.
+
+---
+
+## Part A: Firmware and host library (this repo, branch `feature/blinka-uart`)
+
+### Task 1: Baseline build
+
+**Files:** none changed.
+
+**Step 1: Base the branch on the SDK upgrade.**
+- Upstream `main` is still on pico-sdk 1.1.0. This plan's firmware APIs were checked against 2.1.0; the branch carries 2.2.0, which keeps them, so it builds on `feature/pico-sdk-2.2.0`, which also carries the `StreamBuffer.h` include fix newer GCC needs.
+- The existing `feature/blinka-uart` points at the old `feature/update_ci_existing_boards` tip and has no commits of its own, so recreate it:
+
+```bash
+git switch -C feature/blinka-uart feature/pico-sdk-2.2.0
+```
+
+Once `feature/pico-sdk-2.2.0` is merged upstream, rebase onto `main` instead.
+
+**Step 2: Make sure the SDK submodule is populated.**
+
+```bash
+git submodule update --init --recursive
+```
+
+**Step 3: Build the Pico image.**
+
+```bash
+cmake -S firmware/source -B build/pico -DBOARD=PICO -DI2S_ALLOW=0 -DWS2812_ENABLED=1 -DWS2812_SIZE=1000 -DHUB75_ALLOW=0
+```
+
+```bash
+cmake --build build/pico -j "$(sysctl -n hw.ncpu)"
+```
+
+Expected: `build/pico/u2if.uf2` exists. (`build` is gitignored.)
+
+**Step 4: Flash and smoke-test the existing UART.** Hold BOOTSEL, plug in the Pico, copy `build/pico/u2if.uf2` to the drive. Jumper GP0 → GP1.
+
+### Task 2: Loopback test script (write it first; it must fail on 0.6.0)
+
+**Files:**
+- Create: `examples/uart_loopback.py`
+
+**Step 1: Write the script.** It uses this repo's `machine` package and checks: 8N1 round trip at 9600 and 115200, a 300-byte write (forces chunking), 7E1 and 8O2 round trips, `status()` returning `rx_level`, and `deinit()` then `init()` again.
+
+```python
+"""UART loopback self-test. Jumper TX to RX first (Pico UART0: GP0 -> GP1)."""
+import sys
+import time
+from machine import UART
+
+def roundtrip(uart, payload, timeout=1.0):
+    uart.write(payload)
+    got = bytes(uart.read(len(payload), timeout=timeout))
+    assert got == payload, f"sent {payload!r}, got {got!r}"
+
+uart = UART(int(sys.argv[1]) if len(sys.argv) > 1 else 0)
+for baud, bits, parity, stop in [(9600, 8, None, 1), (115200, 8, None, 1),
+                                 (115200, 7, 0, 1), (115200, 8, 1, 2)]:
+    uart.init(baud, bits=bits, parity=parity, stop=stop)
+    payload = bytes(range(0x20, 0x7F)) if bits == 7 else bytes(range(256))
+    roundtrip(uart, payload[:40])
+    roundtrip(uart, (payload * 2)[:300])
+    uart.write(b"abc")
+    time.sleep(0.05)
+    level, flags = uart.status()
+    assert level == 3 and flags == 0, (level, flags)
+    uart.read(3, timeout=1.0)
+    uart.deinit()
+    print(f"ok {baud} {bits}{'NEO'[0 if parity is None else parity + 1]}{stop}")
+print("PASS")
+```
+
+**Step 2: Run it against firmware 0.6.0.**
+
+```bash
+PYTHONPATH=source python examples/uart_loopback.py 0
+```
+
+Expected: FAIL with `TypeError` on `init(..., bits=...)` (host library doesn't accept format yet). That's the red step.
+
+### Task 3: Firmware INIT with frame format and actual baud
+
+**Files:**
+- Modify: `firmware/source/interfaces/Uart.h`
+- Modify: `firmware/source/interfaces/Uart.cpp`
+- Modify: `firmware/source/interfaces/PicoInterfacesBoard.h` (protocol comments)
+
+**Step 1:** Change `init(const uint8_t *cmd)` to `init(const uint8_t *cmd, uint8_t *response)` and update the call in `process()`.
+
+**Step 2:** Implement:
+
+```cpp
+CmdStatus Uart::init(uint8_t const *cmd, uint8_t *response) {
+    const uint32_t baudrate = convertBytesToUInt32(&cmd[2]);
+    const uint dataBits = cmd[6] == 0 ? 8 : cmd[6];
+    const uint stopBits = cmd[8] == 0 ? 1 : cmd[8];
+    if (baudrate == 0 || dataBits < 5 || dataBits > 8 || stopBits > 2 || cmd[7] > 2) {
+        return CmdStatus::NOK;
+    }
+    const uint actual = uart_init(_uartInst, baudrate);
+    uart_set_format(_uartInst, dataBits, stopBits, static_cast<uart_parity_t>(cmd[7]));
+    gpio_set_function(_txGP, GPIO_FUNC_UART);
+    gpio_set_function(_rxGP, GPIO_FUNC_UART);
+    drainRxQueue();
+    _overrun = false;
+    _queueFull = false;
+    convertUInt32ToBytes(actual, &response[2]);
+    setInterfaceState(InterfaceState::INTIALIZED);
+    return CmdStatus::OK;
+}
+```
+
+Add `void drainRxQueue()` (loop `queue_try_remove` until empty) and `bool _overrun, _queueFull` members.
+
+**Step 3:** Update the `UART0_INIT` comment in `PicoInterfacesBoard.h` to the v2 layout above.
+
+**Step 4:** Build (Task 1, Step 3). Expected: no warnings from `Uart.cpp`.
+
+### Task 4: Firmware DEINIT
+
+**Files:**
+- Modify: `firmware/source/interfaces/Uart.cpp`
+
+```cpp
+CmdStatus Uart::deInit() {
+    if (getInterfaceState() == InterfaceState::INTIALIZED) {
+        uart_deinit(_uartInst);
+        gpio_set_function(_txGP, GPIO_FUNC_NULL);
+        gpio_set_function(_rxGP, GPIO_FUNC_NULL);
+    }
+    drainRxQueue();
+    setInterfaceState(InterfaceState::NOT_INITIALIZED);
+    return CmdStatus::OK;
+}
+```
+
+`GPIO_FUNC_NULL` releases the pins so `GPIO_INIT_PIN` can use them afterwards.
+
+### Task 5: Firmware overrun tracking and STATUS command
+
+**Files:**
+- Modify: `firmware/source/interfaces/PicoInterfacesBoard.h` (add `UART0_STATUS = 0x54`, `UART1_STATUS = UART0_STATUS + UART0_UART1_OFFSET`)
+- Modify: `firmware/source/interfaces/Uart.h`, `Uart.cpp`
+
+**Step 1:** In `task()`, after the read loop:
+
+```cpp
+uart_hw_t *hw = uart_get_hw(_uartInst);
+if (hw->rsr & UART_UARTRSR_OE_BITS) {
+    _overrun = true;
+    hw->rsr = UART_UARTRSR_BITS;   // any write clears the error bits
+}
+if (uart_is_readable(_uartInst) && queue_is_full(&_rxUartQueue)) {
+    _queueFull = true;
+}
+```
+
+Note: `task()` already limits each pass to the free queue space, so bytes are not dropped in software. Loss happens when the 32-byte hardware FIFO overruns while the queue is full, which the `OE` bit catches.
+
+**Step 2:** Add `status()` and dispatch it in `process()`:
+
+```cpp
+CmdStatus Uart::status(uint8_t *response) {
+    convertUInt16ToBytes(static_cast<uint16_t>(queue_get_level(&_rxUartQueue)), &response[2]);
+    response[4] = (_overrun ? 0x01 : 0x00) | (_queueFull ? 0x02 : 0x00);
+    _overrun = false;
+    _queueFull = false;
+    return CmdStatus::OK;
+}
+```
+
+**Step 3:** Build. Expected: clean.
+
+### Task 6: Version bump
+
+**Files:**
+- Modify: `firmware/source/CMakeLists.txt:10` → `project(u2if VERSION "0.7.0")`
+
+### Task 7: Host library (`machine.UART`) catches up
+
+**Files:**
+- Modify: `source/machine/u2if_const.py` (add `UART0_STATUS = 0x54`, `UART1_STATUS`; update INIT comment)
+- Modify: `source/machine/uart.py`
+
+**Step 1:** `init(self, baudrate=9600, bits=8, parity=None, stop=1)`. Encode parity for the wire as `{None: 0, 0: 1, 1: 2}[parity]` (MicroPython in, SDK enum out). Append `bytes([bits, wire_parity, stop])` after the baud. Raise `ValueError` on `NOK`. Clear `self._rx_buffer` on init.
+
+**Step 2:** `deinit()` sets `self._initialized = False` (currently it never does).
+
+**Step 3:** Add `status()` returning `(rx_level, flags)` from `UARTn_STATUS`. Add the host-side `self._rx_buffer.qsize()` to `rx_level` so the number means "bytes not yet returned to the caller".
+
+### Task 8: Verify on hardware (green step)
+
+**Step 1:** Build and flash 0.7.0 (Task 1, Steps 3–4).
+
+**Step 2:**
+
+```bash
+PYTHONPATH=source python examples/uart_loopback.py 0
+```
+
+Expected: four `ok …` lines then `PASS`.
+
+**Step 3:** Repeat with `1` after moving the jumper to GP8 → GP9.
+
+**Step 4 (optional, real parity check):** Loopback can't prove the parity bit is right because both ends share a config. Connect a USB-serial adapter to GP0/GP1, open it with `pyserial` at 115200 7E1, and check bytes pass both ways.
+
+**Step 5: Back-compat check.** Flash a 0.6.0 release image. Run `examples/uart_rw.py` with the new host library and confirm 8N1 still works (format bytes ignored).
+
+### Task 9: Build every board and commit
+
+**Step 1:** `build-all.sh` uses `nproc`. Either install coreutils (`brew install coreutils`, which provides `gnproc`, then alias it) or change the script to fall back: `CORES_NB=$(nproc --all 2>/dev/null || sysctl -n hw.ncpu)`.
+
+**Step 2:**
+
+```bash
+cd firmware && ./build-all.sh
+```
+
+Expected: ten `u2if_*_v0.7.0.uf2` files in `firmware/release/`.
+
+**Step 3:** Commit in small pieces: firmware INIT/DEINIT, STATUS, version bump, host library, example. Push the branch to `origin` and check that `.github/workflows/build_uf2.yml` passes.
+
+**Step 4:** Open a PR against `adafruit/u2if` that references issue #21 and includes the protocol table above.
+
+---
+
+## Part B: Blinka (fork of adafruit/Adafruit_Blinka)
+
+Basic 8N1 works against firmware 0.6.0, so this can start before Part A merges. Frame format and `STATUS` are used only when the firmware reports ≥ 0.7.0.
+
+### Task 10: Set up the fork
+
+```bash
+gh repo fork adafruit/Adafruit_Blinka --clone
+```
+
+```bash
+cd Adafruit_Blinka && git switch -c u2if-uart && python -m pip install -e . pytest
+```
+
+```bash
+python -m pytest tests -q
+```
+
+Expected: the existing suite passes. Record the count.
+
+### Task 11: Unit tests for the backend (write first)
+
+**Files:**
+- Create: `tests/test_rp2040_u2if_uart.py`
+
+Follow the style of `tests/test_busio_i2c.py`: no board detection, no hardware. Build a `FakeHid` with `write(report)` that records reports and `read(64)` that returns scripted responses. Point the backend's helper at it.
+
+Cases:
+
+1. `UART(0, baudrate=9600)` sends `50 00 80 25 00 00 08 00 01` and accepts an `OK` response.
+2. Parity translation: Blinka `0` (even) → wire `1`; Blinka `1` (odd) → wire `2`; `None` → `0`.
+3. Firmware 0.6.0 plus `bits=7` raises `NotImplementedError` with a "firmware ≥ 0.7.0" message.
+4. `write(b"x" * 100)` sends two `0x52` reports with payload lengths 62 and 38, and returns 100.
+5. `read(5)` assembles bytes across two `0x53` responses (3 bytes, then 2).
+6. `read(5)` with no data returns `None` after `timeout`. Use `timeout=0.05` to keep it fast.
+7. `readline()` returns through `b"\n"` and leaves the rest buffered for the next `read`.
+8. Index 1 uses IDs `0xC0`–`0xC4`.
+9. `in_waiting` on 0.7.0 uses `0x54`; on 0.6.0 it drains with `0x53` into the host buffer.
+10. Pin lookup: `(GP0, GP1)` on `PICO_U2IF` → index 0; `(GP2, GP3)` → `ValueError` listing valid pairs; `MACROPAD_U2IF` → `NotImplementedError`.
+
+```bash
+python -m pytest tests/test_rp2040_u2if_uart.py -q
+```
+
+Expected: FAIL (module doesn't exist).
+
+### Task 12: Helper methods in `rp2040_u2if.py`
+
+**Files:**
+- Modify: `src/adafruit_blinka/microcontroller/rp2040_u2if/rp2040_u2if.py`
+
+**Step 1:** Constants: `SYS_GET_VN = 0x12`, `UART0_INIT = 0x50`, `UART0_DEINIT = 0x51`, `UART0_WRITE = 0x52`, `UART0_READ = 0x53`, `UART0_STATUS = 0x54`, `UART_INDEX_OFFSET = 0x70`.
+
+**Step 2:** `firmware_version()`: send `SYS_GET_VN`, return `(major, minor, patch)` from `resp[2:5]`, cache it.
+
+**Step 3:** Methods, each taking `index`:
+- `uart_configure(index, baudrate, bits, wire_parity, stop)` returns the actual baud (or the requested one on 0.6.0).
+- `uart_deinit(index)`.
+- `uart_write(index, buf)` splits into 62-byte chunks.
+- `uart_read(index)` returns `bytes` (≤ 61) from one `READ`.
+- `uart_status(index)` returns `(rx_level, flags)`.
+
+Replace the unused `self._uart_rx_buffer = None` with nothing (the buffer lives in the UART object).
+
+### Task 13: `rp2040_u2if/uart.py`
+
+**Files:**
+- Create: `src/adafruit_blinka/microcontroller/rp2040_u2if/uart.py`
+
+**Step 1:** A pin table keyed by board id, from the table in "Background facts":
+
+```python
+_UART_PINS = {
+    ap_board.PICO_U2IF: ((0, 0, 1), (1, 8, 9)),
+    ap_board.FEATHER_U2IF: ((0, 0, 1),),
+    # ... FEATHER_CAN/EPD/RFM, ITSYBITSY, KB2040 same as FEATHER
+    ap_board.QTPY_U2IF: ((1, 20, 5),),
+    ap_board.QT2040_TRINKEY_U2IF: ((0, 1, 2),),
+}
+```
+
+**Step 2:** `class UART` with `__init__(self, tx, rx, *, baudrate, bits, parity, stop, timeout, receiver_buffer_size)`:
+- Look up `(tx.id, rx.id)` for `detector.board.id`; raise `ValueError` (unknown pair) or `NotImplementedError` (board has no UART).
+- Translate parity `{None: 0, 0: 1, 1: 2}`.
+- On firmware < 0.7.0 allow only 8N1.
+- Keep a host `bytearray` RX buffer capped at `receiver_buffer_size`.
+
+**Step 3:** CircuitPython semantics:
+- `read(nbytes=None)`: poll `uart_read` until `nbytes` are buffered or `timeout` passes; with `nbytes=None`, keep reading until a poll returns nothing after `timeout`. Return `bytes`, or `None` if nothing arrived.
+- `readinto(buf, nbytes=None)`: same, returns count or `None`.
+- `readline()`: until `b"\n"` or timeout; `None` if empty.
+- `write(buf)`: returns `len(buf)`.
+- `in_waiting`, `reset_input_buffer()`, `baudrate` setter (re-runs `uart_configure`), `timeout` property, `deinit()`.
+
+**Step 4:** Run the Task 11 tests. Expected: PASS.
+
+### Task 14: The busio hook
+
+**Files:**
+- Modify: `src/busio.py` (`UART.__init__`)
+
+Add **one** branch at the top of the backend selection, keyed on the chip so every u2if board is covered:
+
+```python
+if detector.chip.id == ap_chip.RP2040_U2IF:
+    from adafruit_blinka.microcontroller.rp2040_u2if.uart import UART as _UART
+    self._uart = _UART(tx, rx, baudrate=baudrate, bits=bits, parity=parity,
+                       stop=stop, timeout=timeout,
+                       receiver_buffer_size=receiver_buffer_size)
+    return
+```
+
+It must come before the `from microcontroller.pin import uartPorts` line, which raises `ImportError` on u2if. Set `self._baudrate` and `self._timeout` before returning, as the other paths do.
+
+If maintainers prefer per-board branches (the I2C/SPI style), the same backend can expose `UART_Pico`, `UART_Feather`, … subclasses instead. Raise this in the PR description.
+
+### Task 15: Board aliases
+
+**Files:**
+- Modify: `src/adafruit_blinka/board/pico_u2if.py`: `TX = TX0 = GP0`, `RX = RX0 = GP1`, `TX1 = GP8`, `RX1 = GP9`
+- Modify: `feather_u2if.py`, `feather_epd_u2if.py`, `itsybitsy_u2if.py`: add `TX = GP0`, `RX = GP1` if missing
+- Modify: `qtpy_u2if.py`: `TX = GP20`, `RX = GP5`
+- Modify: `qt2040_trinkey_u2if.py`: `TX = GP1`, `RX = GP2`
+
+Check each file first; `feather_can`, `feather_rfm`, `kb2040` and `rp2040_one` already define `TX`/`RX`.
+
+### Task 16: Hardware test through Blinka
+
+**Files:**
+- Create: `examples/u2if_uart_loopback.py` in the Blinka fork (or keep it local)
+
+```python
+import board, busio
+uart = busio.UART(board.TX, board.RX, baudrate=115200, timeout=1)
+uart.write(b"hello u2if\n")
+print(uart.readline())
+uart.deinit()
+```
+
+```bash
+BLINKA_U2IF=1 python examples/u2if_uart_loopback.py
+```
+
+Expected: `b'hello u2if\n'`. Run on firmware 0.6.0 (8N1 only) and 0.7.0.
+
+### Task 17: Lint and PR
+
+```bash
+pre-commit run --all-files
+```
+
+```bash
+python -m pytest tests -q
+```
+
+Expected: all green, with the new tests added to the Task 10 count. Open a PR to `adafruit/Adafruit_Blinka` linking adafruit/u2if#21 and the firmware PR. Say that formats other than 8N1 need firmware ≥ 0.7.0.
+
+---
+
+## Part C: Later, if polling isn't enough
+
+- **Combined poll:** a `SYS_POLL` command returning RX levels for UART0/1 plus pending GPIO IRQ count in one round trip. Cuts host round trips when several inputs are active.
+- **Push delivery:** have `Uart::task()` send unsolicited `UARTn_READ`-shaped reports when data arrives. This needs a host reader thread that routes reports by ID in both `source/machine/u2if.py` and Blinka's helper. Larger change; only worth it for high baud rates or latency-sensitive devices.
