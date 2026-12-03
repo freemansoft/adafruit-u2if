@@ -1194,6 +1194,11 @@ It uses only HID, so it has no serial-port pairing problem.
 
 The fix is Blinka-only, in two steps. Step 1 is the low-impact, high-value part and can go on its own.
 
+**Priority (decided 2026-12-03): Step 1's u2if part is the highest-priority follow-up in this plan.** That part is opening the serial port with the same USB serial number as the HID device.
+- It's the smallest change and removes the worst failure: HID commands going to one board while stream data goes to another.
+- It's what u2if's own library already does (`helper.find_serial_port(vid, pid, serial)`; see the precedent above).
+- Do it before the thread-safety lock and the firmware-features follow-up.
+
 **Step 1: pin to the board first opened (no new settings).**
 - After the first `hid.open()`, read `self._hid.get_serial_number_string()` and keep it.
 - In `_reset()`, reopen with `hid.open(vid, pid, serial)`. This fixes the switch during the reset reopen for both adapters.
