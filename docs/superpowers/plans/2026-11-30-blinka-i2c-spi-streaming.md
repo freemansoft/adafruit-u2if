@@ -1224,3 +1224,82 @@ The fix is Blinka-only, in two steps. Step 1 is the low-impact, high-value part 
 - **Hardware:**
   - Two Picos plugged in at once. With and without `BLINKA_U2IF_SERIAL`, check that HID, streamed SPI, NeoPixel and the reset reopen all stay on one board, e.g. by toggling an LED pin.
   - The same with two MCP2221s, if available.
+
+---
+
+# Follow-up: firmware features Blinka doesn't use yet (separate Blinka PRs)
+
+**Reviewed 2026-12-03** by reading the firmware, u2if's own `machine` library and Blinka `upstream/main`. Nothing has been tried yet. Not part of this plan's phases.
+
+The u2if firmware has three features that u2if's own library uses and Blinka doesn't. None of them has a direct CircuitPython API.
+
+## GPIO edge events
+
+**Firmware:**
+- `GPIO_SET_IRQ` (0x23): `| ID | GP | EVENT (rising, falling or both) | DEBOUNCED |`.
+- **Raw mode:** SDK GPIO interrupts.
+- **Debounced mode:**
+  - a 1 ms timer;
+  - an edge is accepted after 3 ms stable for a press, or 20 ms for a release;
+  - 32-bit masks, so GP0–31 only.
+- **Fetching:** events go into a 60-event buffer, and the host fetches them with `GPIO_GET_IRQ` (0x24). Each event is one byte: GP number in bits 0–5, edge in bits 6–7.
+- **Overflow:** once 60 are waiting, more edges are dropped silently.
+- **Nothing is pushed to the host.** u2if's library has `Pin.irq(handler=...)`, but the handlers only run when the program calls `Pin.process_irq()`, which polls (`examples/rotary_encoder.py`, `examples/external/rotary.py`).
+
+**In Blinka:**
+- **No callbacks.** CircuitPython has no pin-interrupt callback API, so Blinka shouldn't add one.
+- **The polled CircuitPython APIs fit:**
+  - **`keypad.Keys` (Blinka has a generic `src/keypad.py`).**
+    - It starts a background thread that reads each pin through `digitalio`. On u2if that's one HID round trip per key per scan, made from a second thread, so the thread-safety issue applies (see "Follow-up: thread safety").
+    - Presses shorter than the scan interval are missed.
+    - **u2if backend:** set debounced edge events on the key pins. Each scan is then one `GPIO_GET_IRQ` for all keys, and presses between scans aren't lost (up to 60 events).
+  - **`rotaryio.IncrementalEncoder`.** Blinka raises `NotImplementedError` on non-Linux boards. A u2if backend could decode raw A/B edge events, as u2if's `external/rotary.py` does. That's fine for a knob turned by hand. A fast encoder overflows the 60-event buffer between polls.
+  - **`countio.Counter`.** Blinka doesn't have the module. Counting edge events works for slow signals only, because of the buffer limit.
+
+## Pin groups
+
+**Firmware:**
+- `GROUP_GPIO_SET_VALUES` (0x28): `| ID | MASK[4] | VALUES[4] |`. Sets any of GP0–31 in one command.
+- `GROUP_GPIO_GET_ALL_VALUES` (0x29): returns all 32 pin levels in one response.
+- The pins must be set up first with the normal GPIO commands.
+
+**In Blinka:**
+- There's no CircuitPython API for writing several pins at once, so this can't be a user-facing feature.
+- It's useful inside a u2if `keypad` backend:
+  - `Keys`: one round trip per scan instead of one per key.
+  - `KeyMatrix`: per row, one group write to drive the row and one group read for the columns. That's 2 round trips per row instead of one per pin.
+- A group read is the simple option for `Keys` when debounced edge events aren't wanted. Debounce on the host then, the way the generic `keypad` does.
+
+## I2S output
+
+**Firmware:**
+- I2S output to a DAC or amplifier only: stereo, 16 bits per channel, through PIO and DMA.
+- `I2S_WRITE_BUFFER` (0xB3) announces up to 4,000 bytes over HID, the samples follow on the serial port, and a completion report comes back.
+- This is the same shape as the streamed SPI writes, so the streaming code here is the model.
+- **Only in the `pico_i2s` release build** (`I2S_ALLOW=1`), only for the Pico, with fixed pins GP10 clock, GP11 word select and GP12 data. `board_config.h` says it uses a lot of RAM.
+
+**In Blinka:**
+- **The CircuitPython API is `audiobusio.I2SOut(bit_clock, word_select, data)`,** plus samples from `audiocore.WaveFile` or `RawSample`, played in the background with `play()`, `stop()` and `playing`. Blinka has none of these modules.
+- **Feeding it:**
+  - Background playback needs a thread feeding the firmware. 44.1 kHz stereo is 176 KB/s, about 44 announces a second.
+  - That depends on the thread-safety follow-up.
+  - It's close to the release firmware's serial-port speed (about 270 KB/s), but comfortable on the pico-sdk 2.2.0 build (about 780 KB/s).
+- **Firmware error codes:** "too many bytes" and "no buffer available". The second suggests a buffer queue; check how many buffers it has before designing double buffering.
+- **Low priority:** a whole new module family for one firmware build.
+
+## Order
+
+1. **u2if `keypad` backend.**
+   - Speeds up a module Blinka already has, and stops missed presses.
+   - Use group reads for `Keys` and `KeyMatrix`, with debounced edge events as an option for `Keys`.
+   - Needs the thread-safety lock first, or scanning on demand in `events.get()` instead of in a thread. That's simpler, but it differs from CircuitPython, where scanning happens in the background.
+2. **`rotaryio` on u2if, from edge events.** Documented as suitable for hand-turned encoders.
+3. **`countio`.** Only if someone needs it.
+4. **`audiobusio.I2SOut`.** Only if there's demand. Pico `pico_i2s` build only.
+
+**Tests:**
+- **Unit:** a fake HID that returns `GPIO_GET_IRQ` and `GROUP_GPIO_GET_ALL_VALUES` responses. Check the event decoding, the 60-event overflow, and the `KeyMatrix` row and column mapping.
+- **Hardware:**
+  - buttons on the Pico Explorer Base (A, B, X, Y);
+  - a hand-turned rotary encoder;
+  - for I2S, a Pico flashed with `pico_i2s` and an I2S amplifier.
