@@ -1133,40 +1133,83 @@ Remove Phase 1's case 7 ("I2C unchanged"), which these replace.
 
 ---
 
-# Follow-up: two u2if boards plugged in at once (separate Blinka PR)
+# Follow-up: two USB adapters of the same kind plugged in at once (separate Blinka PR)
 
-**Found 2026-12-03** by reading the code. Not tested, because only one board was available. Not part of this plan's phases.
+**Found 2026-12-03** by reading the code. Not tested, because only one board was available. Not part of this plan's phases. Covers u2if and the MCP2221.
 
-**Problem:** Blinka finds a u2if board by its USB vendor:product pair alone, such as `cafe:4005` for a Pico. It does this in three separate places, and each takes the first match:
+## The problem
 
+Blinka finds a HID-based adapter by its USB vendor:product pair alone, and takes the first match each time.
+
+**u2if** (`cafe:4005` for a Pico) does this in four places:
 1. **Detection.** `adafruit_platformdetect` (`chip.py`, then `_rp2040_u2if_id()` in `board.py`) takes the first `hid.enumerate()` entry with a known pair.
-2. **HID.** The board module calls `rp2040_u2if.open(0xCAFE, 0x4005)`, and hidapi opens the first matching device. `_reset()` reopens HID by vid:pid after `SYS_RESET`, so it can come back to a different board.
-3. **Serial port.** `_open_serial()` on the streaming branch, and `neopixel_write()` on `main`, open the first `list_ports.comports()` entry with the same vid:pid.
+2. **HID.** Importing the board module (e.g. `board/pico_u2if.py`) calls `rp2040_u2if.open(0xCAFE, 0x4005)`, and hidapi opens the first matching device.
+3. **Reset reopen.** `_reset()` sends `SYS_RESET`, closes, waits `RP2040_U2IF_RESET_DELAY` (1 s), then reopens by vid:pid.
+4. **Serial port.** `_open_serial()` on the streaming branch, and `neopixel_write()` on `main`, open the first `list_ports.comports()` entry with the same vid:pid.
 
-**What can go wrong:**
-- Nothing ties the HID device and the serial port to the same physical board.
-- With two boards of the same type plugged in, such as two Picos, HID commands can go to one board and streamed SPI or NeoPixel data to the other.
-  - The board that got the announce waits for data that never arrives, and the write fails with a timeout.
+**MCP2221** (`04d8:00dd`) does the same:
+- detection by vid:pid;
+- `MCP2221.__init__` opens with `hid.open(MCP2221.VID, MCP2221.PID)`;
+- `_reset()` reopens by vid:pid after `BLINKA_MCP2221_RESET_DELAY` (0.5 s).
+
+It uses only HID, so it has no serial-port pairing problem.
+
+**Other adapters:**
+- **MCP2222:** Blinka calls `pymcp2222.MCP2222Device().open()` with no arguments. Whether `pymcp2222` can pick a device hasn't been checked.
+- **FT232H / FT2232H:** already selectable. `BLINKA_FT232H` (and `BLINKA_FTX232H_n`) can hold a full pyftdi URL, such as `ftdi://ftdi:232h:<serial>/1`, and Blinka uses it as given. This is the model to follow.
+
+## What can go wrong with two of the same adapter
+
+- **No choice.** The program gets whichever board is found first, and there's no way to ask for a particular one.
+- **The reset reopen can switch boards.**
+  - While the board that was reset is still reconnecting, the other board is the only match.
+  - The reopen can therefore open the board that *wasn't* reset, and the program carries on with it.
+  - This affects both u2if and MCP2221 with the default reset delay.
+- **u2if only: HID and the serial port can be on different boards.**
+  - Nothing ties the HID device and the serial port to the same physical board.
+  - The board that got the announce waits for stream data that never arrives, and the write fails with a timeout.
   - The other board gets bytes on its serial port with no announce. What its firmware does with them hasn't been checked.
-- There's no way to choose which board a program uses. Blinka drives one board per process, and the board is whichever enumerates first.
+- **One process, one board.** Blinka loads one `board` module and has one module-level driver object (`rp2040_u2if`, `mcp2221`). One program can't drive two boards at once. Changing that is out of scope.
 
-**What can pair them:**
-- Both interfaces report the same USB serial number, the chip's unique ID.
-- On this Mac, hidapi's `serial_number` and pyserial's `port.serial_number` both give `0xE660D05113227730`.
-- Port names can't be used. On macOS, `/dev/cu.usbmodem1101` comes from the USB location ID (`0x00110000`), not the serial number, because the 18-character serial is longer than macOS will use in a name.
+## What identifies a board
 
-**Proposed fix:**
-- After `hid.open()`, read `self._hid.get_serial_number_string()` and keep it.
-- In `_open_serial()` and `neopixel_write()`, match `port.serial_number` as well as vid:pid.
-- In `_reset()`, reopen with `hid.open(vid, pid, serial)`.
+- Each board has a USB serial number.
+- On u2if, the HID and serial-port interfaces report the same one, the chip's unique ID.
+  - On this Mac, hidapi's `serial_number` and pyserial's `port.serial_number` both give `0xE660D05113227730`.
+  - Port names can't be used. On macOS, `/dev/cu.usbmodem1101` comes from the USB location ID (`0x00110000`) plus the interface number. The 18-character serial number is longer than macOS will use in a name.
+- MCP2221 boards have a serial number too. Check whether hidapi reports one, and whether it's unique per chip, before relying on it.
+
+## Proposed fix
+
+The fix is Blinka-only, in two steps. Step 1 is the low-impact, high-value part and can go on its own.
+
+**Step 1: pin to the board first opened (no new settings).**
+- After the first `hid.open()`, read `self._hid.get_serial_number_string()` and keep it.
+- In `_reset()`, reopen with `hid.open(vid, pid, serial)`. This fixes the switch during the reset reopen for both adapters.
+- u2if: in `_open_serial()` and `neopixel_write()`, match `port.serial_number` as well as vid:pid.
 - If the serial number is missing or empty, keep today's vid:pid behaviour.
-- Optional: an environment variable, such as `BLINKA_U2IF_SERIAL`, to pick a board.
-  - `open()` would pass it to `hid.open()`.
-  - `adafruit_platformdetect` would need to honour it too. That repo is `Adafruit_Python_PlatformDetect`, so it would be a second PR.
-- Check that pyserial reports the same serial number on Linux and Windows. On Windows, composite devices can report the parent device's details.
+- This makes two boards plugged in *safe*, but it doesn't choose between them.
 
-**Tests:**
-- Unit:
-  - Use a fake hid device and fake `comports()` with two boards, listing their ports in the opposite order to HID. Assert that the port matching the HID serial number is opened.
+**Step 2: choose a board by serial number.**
+- New environment variables, read before `import board`, like the existing `BLINKA_*` settings: `BLINKA_U2IF_SERIAL` and `BLINKA_MCP2221_SERIAL`.
+  - It can't be a Python call. Importing `board` already opens the device.
+- `open()` passes the value to the first `hid.open(vid, pid, serial)`, and Step 1 keeps everything on that board.
+- **Two of the same board type** (two Picos, or two MCP2221s): no `adafruit_platformdetect` change is needed. Detection gives the same board id whichever is found first.
+- **Two different u2if board types** (e.g. a Pico and a Feather RP2040): `BLINKA_FORCECHIP=RP2040_U2IF` plus `BLINKA_FORCEBOARD=PICO_U2IF` or `FEATHER_U2IF` should already work today, because platformdetect checks those first and each board module opens its own vid:pid. Not tested.
+- Optional, as a second PR to `Adafruit_Python_PlatformDetect`: have detection honour the serial-number variables, so a mismatched serial number fails at detection rather than at open.
+- Document how to list serial numbers, e.g. `hid.enumerate(0xCAFE, 0x4005)` or `hid.enumerate(0x04D8, 0x00DD)`, or add a small helper script.
+
+**To check:**
+- pyserial reports the same serial number as hidapi on Linux and Windows. On Windows, composite devices can report the parent device's details.
+- `pymcp2222`'s `open()` arguments, to decide whether MCP2222 can join this change.
+
+## Tests
+
+- **Unit:**
+  - A fake hid module with two devices with the same vid:pid. Assert that `_reset()` reopens the device with the first serial number.
+  - With `BLINKA_*_SERIAL` set, the named device is opened.
+  - u2if: fake `comports()` listing the two boards' ports in the opposite order to HID. Assert that the port matching the HID serial number is opened.
   - A missing serial number falls back to vid:pid.
-- Hardware: two Picos plugged in at once. Check that streamed SPI and NeoPixel writes go to the board that HID opened, including after `_reset()`.
+- **Hardware:**
+  - Two Picos plugged in at once. With and without `BLINKA_U2IF_SERIAL`, check that HID, streamed SPI, NeoPixel and the reset reopen all stay on one board, e.g. by toggling an LED pin.
+  - The same with two MCP2221s, if available.

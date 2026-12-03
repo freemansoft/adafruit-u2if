@@ -560,7 +560,7 @@ U2IF@00110000
 3. **Windows:** not checked.
 
 **Selection rule for the stream port:** this extends the debug-log plan's Task 8 rule.
-- Keep ports that match vid:pid, plus the USB serial number from HID (see "Follow-up: two u2if boards plugged in at once" in the streaming plan).
+- Keep ports that match vid:pid, plus the USB serial number from HID (see "Follow-up: two USB adapters of the same kind plugged in at once" in the streaming plan).
 - Prefer the port whose interface name is "CDC Streamed data channel".
 - Without names (macOS without IOKit), take the lowest interface number.
 
