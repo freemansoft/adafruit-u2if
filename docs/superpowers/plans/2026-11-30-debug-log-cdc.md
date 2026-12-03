@@ -95,6 +95,8 @@ Leave `pico_enable_stdio_usb` and `pico_enable_stdio_uart` at 0. `pico_stdlib` a
 #endif
 ```
 
+**Keep the Pico's product ID** (found 2026-12-03). The Pico's `USB_PID` in `usb_descriptors.c` is computed as `0x4000 | (CFG_TUD_CDC << 0) | (CFG_TUD_HID << 2) | ...`, so `CFG_TUD_CDC 2` turns `cafe:4005` into `cafe:4006`. Neither `adafruit_platformdetect` nor Blinka's `pico_u2if.py` would find the board. Hard-code `#define USB_PID 0x4005` for the Pico, as the other boards already do.
+
 TinyUSB uses the same RX/TX buffer sizes for every CDC instance. At today's `19*64*2` bytes each way that's about 4.9 KB more RAM for the log port. If that matters, shrink both sizes and check that streaming speed is unchanged (Task 7, Step 4).
 
 **Step 2: interface numbers.** Append the log CDC **after** HID so existing interface numbers don't move:

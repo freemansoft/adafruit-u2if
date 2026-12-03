@@ -505,3 +505,68 @@ Expected: all green, with the new tests added to the Task 10 count. Open a PR to
 
 - **Combined poll:** a `SYS_POLL` command returning RX levels for UART0/1 plus pending GPIO IRQ count in one round trip. Cuts host round trips when several inputs are active.
 - **Push delivery:** have `Uart::task()` send unsolicited `UARTn_READ`-shaped reports when data arrives. This needs a host reader thread that routes reports by ID in both `source/machine/u2if.py` and Blinka's helper. Larger change; only worth it for high baud rates or latency-sensitive devices.
+
+### Option: each UART as its own USB serial port (added 2026-12-03)
+
+This is an alternative to the HID UART commands, not yet decided. The firmware would expose each enabled UART as a second (or third) USB serial (CDC) port and bridge it to the hardware UART. The MCP2221A works this way (see "Findings (2026-12-03)").
+
+**What it gains:**
+- **No host polling.** Received bytes wait in the USB stack and the firmware's CDC buffer until the host reads them.
+- **Writes don't block the firmware.** Move bytes from CDC to the UART in `task()` while the TX FIFO has room, instead of spinning in `uart_putc_raw`. That avoids the RX overrun predicted in the findings.
+- **Standard serial settings.** The host sets baud, data bits, parity and stop bits the normal way. The firmware applies them in `tud_cdc_line_coding_cb` with `uart_init` and `uart_set_format`. This replaces Part A's v2 `INIT` fields.
+- **Separate from HID.** UART traffic doesn't share the HID request/response path, so it needs no lock against I2C, SPI or GPIO.
+- **Simpler Blinka backend.** A pyserial wrapper, which an MCP2221 `busio.UART` could share.
+
+**What it costs:**
+- **The Pico's product ID changes.**
+  - In `usb_descriptors.c`, the Pico's `USB_PID` is computed: `0x4000 | (CFG_TUD_CDC << 0) | (CFG_TUD_HID << 2) | ...`.
+  - Setting `CFG_TUD_CDC` to 2 turns `cafe:4005` into `cafe:4006`. Neither `adafruit_platformdetect` nor Blinka's `pico_u2if.py` would find the board.
+  - **Fix:** hard-code `USB_PID 0x4005` for the Pico, as the other boards already do.
+  - The debug-log plan's second port has the same problem.
+- **Host operating systems cache the interface layout.** Windows in particular remembers it by vendor:product. The extra ports should be a build option, off by default.
+- **USB descriptors.**
+  - Each serial port uses 2 interfaces and 3 endpoints.
+  - Append the new ports after HID, so the existing interface numbers (0 and 1 for the stream port, 2 for HID) don't move.
+  - Pick endpoint numbers that don't clash with the debug-log plan's `0x84/0x05/0x85`.
+  - The RP2040 has endpoint numbers up to 15 in each direction, so two UART ports plus the debug log fit.
+- **RAM.** TinyUSB gives every serial port the same RX and TX buffer sizes (`CFG_TUD_CDC_RX_BUFSIZE` and `CFG_TUD_CDC_TX_BUFSIZE`).
+- **Pins.** The UART pins are still fixed per board.
+  - Claim them when the host opens the port or sets its line coding.
+  - Release them when the port is closed, so the GPIO commands can use them.
+  - The HID `UARTn_*` commands must refuse while the port owns the UART, and the other way round.
+- **Stream code.** `StreamedInterface` uses TinyUSB's single-instance `tud_cdc_*` calls, which always mean instance 0. That stays the stream port as long as it remains the first serial port in the descriptor.
+- **Host libraries must pick the right port.** See below.
+
+**Telling the ports apart**
+
+Every port reports the same vendor:product (`cafe:4005`) and the same USB serial number. Matching on those alone, as Blinka's `_open_serial()` and u2if's `helper.find_serial_port()` do now, can open a UART port and send SPI or NeoPixel stream data out of the UART pins.
+
+What tells the ports apart, as seen on the Pico on 2026-12-03 (`ioreg`):
+
+```
+U2IF@00110000
+  "CDC Streamed data channel"@0   kUSBString = "CDC Streamed data channel"   bInterfaceNumber 0
+  IOUSBHostInterface@1            bInterfaceNumber 1  ->  /dev/cu.usbmodem1101
+  "HID Command channel"@2         kUSBString = "HID Command channel"         bInterfaceNumber 2
+```
+
+1. **Interface name.**
+   - Give each port its own string descriptor, such as "u2if UART0" and "u2if UART1". The stream port is already "CDC Streamed data channel".
+   - On Linux, pyserial returns the name as `port.interface`.
+   - On macOS, pyserial returns `None`. The name is the `kUSBString` on the port's control interface in the IOKit tree, so reading it needs an IOKit lookup. Check whether `adafruit-board-toolkit`, which tells CircuitPython's console and data ports apart, already does this.
+2. **Interface number.** The descriptors fix these numbers.
+   - On macOS, the port name ends in the data interface number. In `usbmodem1101`, `11` comes from the location ID `0x00110000` and `01` is interface 1. A port with data interface 4 would end `1104`.
+   - On Linux, pyserial's `location` ends in the interface number, such as `1-1.1:1.0`.
+3. **Windows:** not checked.
+
+**Selection rule for the stream port:** this extends the debug-log plan's Task 8 rule.
+- Keep ports that match vid:pid, plus the USB serial number from HID (see "Follow-up: two u2if boards plugged in at once" in the streaming plan).
+- Prefer the port whose interface name is "CDC Streamed data channel".
+- Without names (macOS without IOKit), take the lowest interface number.
+
+The UART backend picks its port by the name "u2if UARTn", with its interface number as the fallback.
+
+**Relation to Parts A and B:**
+- If this option is chosen, the HID UART commands stay for older hosts and firmware.
+- Part A's blocking-write fix (in the findings) is still worth doing for them.
+- Decide before Part B, because it changes what the Blinka backend talks to.
