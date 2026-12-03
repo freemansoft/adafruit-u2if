@@ -1158,6 +1158,17 @@ It uses only HID, so it has no serial-port pairing problem.
 - **MCP2222:** Blinka calls `pymcp2222.MCP2222Device().open()` with no arguments. Whether `pymcp2222` can pick a device hasn't been checked.
 - **FT232H / FT2232H:** already selectable. `BLINKA_FT232H` (and `BLINKA_FTX232H_n`) can hold a full pyftdi URL, such as `ftdi://ftdi:232h:<serial>/1`, and Blinka uses it as given. This is the model to follow.
 
+**Precedent in u2if's own Python library:** `source/machine/` in `adafruit/u2if` already does what this follow-up proposes for Blinka. It's the CPython host library the u2if examples use, and it imitates MicroPython's `machine` module; it isn't MicroPython or CircuitPython.
+- **Choosing a board:** `machine.select_interface("0xE660...")` (in `source/machine/__init__.py`) creates `Device(serial_number_str=sn)`.
+- **HID:** `Device` (`source/machine/u2if.py`) goes through its list of known vendor:product pairs and opens HID with `hid.Device(vid, pid, serial)`. It reads the board's serial number, sends `SYS_RESET`, waits 1 s, and reopens with that serial number, so the reopen after the reset stays on the same board (Step 1 below).
+- **Serial port:** `helper.find_serial_port(vid, pid, serial)` matches the serial port on vendor:product *and* serial number. With no serial number given, it takes the first board and still uses that board's serial number to find its port.
+- **Finding serial numbers:** `machine.unique_id()` returns the serial number, and `examples/machine_info.py` prints it. `examples/select_interface.py` shows how to choose a board.
+- **One board per program:** `Device` is a singleton, so `select_interface()` must be called before anything else uses the board.
+
+**What differs in Blinka:**
+- Importing `board` opens the device before user code runs, so a call like `select_interface()` would come too late. Blinka needs an environment variable instead (Step 2 below).
+- Cite this library in the Blinka PR, to show the approach already works with the same firmware.
+
 ## What can go wrong with two of the same adapter
 
 - **No choice.** The program gets whichever board is found first, and there's no way to ask for a particular one.
