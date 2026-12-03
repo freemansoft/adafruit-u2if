@@ -2,7 +2,9 @@
 
 **Repo:** adafruit/Adafruit_Blinka, `--head freemansoft:u2if-serial-pairing`
 
-**Note for the streaming PR:** once this merges, `_open_serial()` on `u2if-spi-streaming` should call `_find_serial_port()` instead of its own `comports()` loop. Rebase and resolve the small conflict in `neopixel_write()`.
+**Relation to #1167 (SPI streaming):** the two branches merge cleanly in either order, and CI's test list passes on the merged result (checked 2026-12-03). But #1167's `_open_serial()` still picks the first port by VID/PID, so streamed SPI writes aren't paired. Whichever PR merges second should make `_open_serial()` call `_find_serial_port()`. If #1167 merges first, rebase this branch and add that here, with a test.
+
+Possible sentence for the PR body: "adafruit/Adafruit_Blinka#1167 adds a second use of the serial port for SPI writes. Whichever of the two merges second will switch it to `_find_serial_port()`."
 
 ```markdown
 The u2if driver talks to a board over two USB interfaces: HID for commands and a USB serial port for NeoPixel data. Each was opened as the first device with a matching VID/PID. With two boards of the same type plugged in, the two could be on different boards, so NeoPixel data went to the wrong one. The reopen after the startup reset could also pick the other board.
