@@ -32,6 +32,56 @@
 - Blinka's `busio.UART` converts parity before calling the backend: `UART.Parity.EVEN → 0`, `UART.Parity.ODD → 1`, `None → None` (MicroPython convention). The Pico SDK enum is `UART_PARITY_NONE=0, EVEN=1, ODD=2`. **These differ; translate carefully.**
 - Toolchain on this Mac: `arm-none-eabi-gcc` and `cmake` are installed. `nproc` is not, so `firmware/build-all.sh` fails on macOS as written.
 
+## Findings (2026-12-03)
+
+**Setup:**
+- Hardware: a Pico on a Pimoroni Pico Explorer Base, running the u2if v0.6.0 release UF2.
+- Code read: Blinka `upstream/main` `busio.py`, and the firmware on pico-sdk 2.2.0.
+
+**Tested on the board:**
+- **`busio.UART` fails on u2if today.** `busio.UART(board.GP0, board.GP1)` raises `ModuleNotFoundError: No module named 'machine'`.
+  - The error comes from `from machine import UART` in the final `else` of the backend `if/elif` chain.
+  - That happens before `from microcontroller.pin import uartPorts` runs. (`rp2040_u2if/pin.py` has no `uartPorts` either.)
+  - So Task 14's hook has to go ahead of the whole chain.
+
+**From reading the code, not tested:**
+- **`UARTn_WRITE` blocks the whole firmware.**
+  - `Uart::write` calls `uart_putc_raw`, which spins until the 32-byte TX FIFO has room.
+  - `processCmd` runs inside `tud_task()`, so while it spins:
+    - no other command runs;
+    - `Uart::task()` doesn't empty RX into the 512-byte queue.
+  - The 32-byte RX FIFO is then the only receive buffer.
+- **Predicted: long loopback writes lose data at any baud rate.**
+  - Chunk 1 of a 62-byte write: 32 bytes go into the FIFO, and the firmware waits about 30 character times. About 30 bytes come back into the RX FIFO.
+  - The main loop then empties RX before chunk 2.
+  - Chunk 2 starts with the TX FIFO nearly full, so it waits about 61 character times. About 61 bytes arrive into a 32-byte RX FIFO, and about 29 are lost.
+  - The loss is counted in characters, so the baud rate doesn't change it.
+  - So Task 2's 300-byte round trip should fail even after Tasks 3–7.
+  - The same applies when a peer device sends while the host is writing.
+  - Task 5's `OE` flag would report it.
+- **Proposed fix, to add to Part A (with Task 4 or 5).**
+  - In `Uart::write`, while `!uart_is_writable`, move readable RX bytes into `_rxUartQueue`, using the same logic as `task()`.
+  - Or call the RX part of `task()` between bytes.
+  - Check it with the 300-byte loopback at 9600 and at 115200.
+- **The u2if USB serial (CDC) port is not a UART bridge.**
+  - It's the data channel for the stream commands (see the debug-log-cdc plan).
+  - A Blinka backend has to use the HID `UARTn_*` commands.
+- **Thread safety.**
+  - UART commands share the single HID request/response path with I2C, SPI and GPIO.
+  - Polling a UART from a background thread while other code uses the board needs a lock.
+  - The proposed per-device `RLock` covers this case. See "Follow-up: thread safety" in the I2C/SPI streaming plan.
+  - Until then, `rp2040_u2if/uart.py` should say so in its docstring.
+
+**MCP2221A, for comparison:**
+- **No Blinka UART backend either.** It hits the same `machine` fallthrough, and `microcontroller/mcp2221/` has no `uart.py`. GP0/GP1 can only be set as UART activity LEDs.
+- **It doesn't need one.**
+  - The chip is a composite USB device: HID for I2C/GPIO/ADC/DAC, and a hardware USB serial (CDC) bridge for its UART.
+  - The OS exposes the bridge as a serial port (`/dev/tty.usbmodem*`, `/dev/ttyACM*`, `COMx`), and you open it with pyserial.
+  - The bridge has its own USB endpoints, separate from HID. So it isn't polled by the host, and it needs no lock against Blinka's I2C/GPIO traffic.
+  - The baud rate is set through the serial port settings. There's no RTS/CTS.
+  - Source: the datasheet and Adafruit's MCP2221 guide; not tested here.
+- **Out of scope here.** If wanted, an MCP2221 `busio.UART` would be a separate, small change: a pyserial wrapper that finds the port by USB VID/PID (04D8:00DD).
+
 ## Wire protocol v2 (UART part only)
 
 Unchanged commands keep their layout. Changes are additive.
@@ -404,7 +454,7 @@ if detector.chip.id == ap_chip.RP2040_U2IF:
     return
 ```
 
-It must come before the `from microcontroller.pin import uartPorts` line, which raises `ImportError` on u2if. Set `self._baudrate` and `self._timeout` before returning, as the other paths do.
+It must come before the whole backend `if/elif` chain. The chain's final `else` runs `from machine import UART`, which raises `ModuleNotFoundError` on u2if, and the `from microcontroller.pin import uartPorts` line after it would fail too (see "Findings (2026-12-03)"). Set `self._baudrate` and `self._timeout` before returning, as the other paths do.
 
 If maintainers prefer per-board branches (the I2C/SPI style), the same backend can expose `UART_Pico`, `UART_Feather`, … subclasses instead. Raise this in the PR description.
 
