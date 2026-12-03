@@ -11,11 +11,12 @@ This PR reads the HID device's USB serial number after opening, reopens with it 
 
 With one board, nothing changes. If the HID device has no serial number, or the serial port doesn't report one, a single board is still used as before. With two boards and no match, `neopixel_write()` raises "Could not find Pico com port." instead of using the wrong port.
 
-This doesn't add a way to choose which board Blinka opens; that's still the first HID match.
+This doesn't add a way to choose which board Blinka opens. That's still the first HID match, and with two boards it changed from run to run in testing.
 
-Tested on a Raspberry Pi Pico on a Pimoroni Pico Explorer Base, on macOS, with the v0.6.0 release UF2:
-- new unit tests, added to CI's test list, including two boards listed in either order;
-- opening the board (with the reset) and finding its serial port.
+Tested on macOS with two Raspberry Pi Picos running the v0.6.0 release UF2, one on a Pimoroni Pico Explorer Base:
+- For each board and each serial port, I sent a streamed SPI write (`SPI0_WRITE_FROM_UART`) announced over that board's HID. It completed only on the port reporting the board's own serial number, and timed out on the other.
+- I ran `open()` six times on each version. On main, the serial port was on the other board every time: the board that was just reset moves in the port list. With this PR, the HID device and the serial port were on the same board every time.
+- New unit tests, added to CI's test list, including two boards listed in either order.
 
-Not tested with two boards plugged in, or on Linux or Windows.
+Not tested on Linux or Windows.
 ```
