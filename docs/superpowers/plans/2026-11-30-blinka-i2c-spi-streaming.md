@@ -1130,3 +1130,43 @@ Remove Phase 1's case 7 ("I2C unchanged"), which these replace.
 - Alternatively, make the setters skip `Pin.init()` when nothing has changed.
 - Add a unit test with a fake pin whose `init()` resets the level, asserting the pin ends at the requested value.
 - Hardware check: read the pin back on a u2if board.
+
+---
+
+# Follow-up: two u2if boards plugged in at once (separate Blinka PR)
+
+**Found 2026-12-03** by reading the code. Not tested, because only one board was available. Not part of this plan's phases.
+
+**Problem:** Blinka finds a u2if board by its USB vendor:product pair alone, such as `cafe:4005` for a Pico. It does this in three separate places, and each takes the first match:
+
+1. **Detection.** `adafruit_platformdetect` (`chip.py`, then `_rp2040_u2if_id()` in `board.py`) takes the first `hid.enumerate()` entry with a known pair.
+2. **HID.** The board module calls `rp2040_u2if.open(0xCAFE, 0x4005)`, and hidapi opens the first matching device. `_reset()` reopens HID by vid:pid after `SYS_RESET`, so it can come back to a different board.
+3. **Serial port.** `_open_serial()` on the streaming branch, and `neopixel_write()` on `main`, open the first `list_ports.comports()` entry with the same vid:pid.
+
+**What can go wrong:**
+- Nothing ties the HID device and the serial port to the same physical board.
+- With two boards of the same type plugged in, such as two Picos, HID commands can go to one board and streamed SPI or NeoPixel data to the other.
+  - The board that got the announce waits for data that never arrives, and the write fails with a timeout.
+  - The other board gets bytes on its serial port with no announce. What its firmware does with them hasn't been checked.
+- There's no way to choose which board a program uses. Blinka drives one board per process, and the board is whichever enumerates first.
+
+**What can pair them:**
+- Both interfaces report the same USB serial number, the chip's unique ID.
+- On this Mac, hidapi's `serial_number` and pyserial's `port.serial_number` both give `0xE660D05113227730`.
+- Port names can't be used. On macOS, `/dev/cu.usbmodem1101` comes from the USB location ID (`0x00110000`), not the serial number, because the 18-character serial is longer than macOS will use in a name.
+
+**Proposed fix:**
+- After `hid.open()`, read `self._hid.get_serial_number_string()` and keep it.
+- In `_open_serial()` and `neopixel_write()`, match `port.serial_number` as well as vid:pid.
+- In `_reset()`, reopen with `hid.open(vid, pid, serial)`.
+- If the serial number is missing or empty, keep today's vid:pid behaviour.
+- Optional: an environment variable, such as `BLINKA_U2IF_SERIAL`, to pick a board.
+  - `open()` would pass it to `hid.open()`.
+  - `adafruit_platformdetect` would need to honour it too. That repo is `Adafruit_Python_PlatformDetect`, so it would be a second PR.
+- Check that pyserial reports the same serial number on Linux and Windows. On Windows, composite devices can report the parent device's details.
+
+**Tests:**
+- Unit:
+  - Use a fake hid device and fake `comports()` with two boards, listing their ports in the opposite order to HID. Assert that the port matching the HID serial number is opened.
+  - A missing serial number falls back to vid:pid.
+- Hardware: two Picos plugged in at once. Check that streamed SPI and NeoPixel writes go to the board that HID opened, including after `_reset()`.
