@@ -1,6 +1,6 @@
 **Title:** mcp2221: choose by serial number when more than one is plugged in
 
-**Repo:** adafruit/Adafruit_Blinka, `--head freemansoft:mcp2221-serial-number` (`a51331c`, not pushed yet)
+**Repo:** adafruit/Adafruit_Blinka, `--head freemansoft:mcp2221-serial-number` (`4000291`, not pushed yet)
 
 **Relation to #1167 and #1168:** merges cleanly with both (checked 2026-12-04). No other open PR touches the MCP2221 driver.
 
@@ -16,13 +16,13 @@ This PR adds `BLINKA_MCP2221_SERIAL_NUMBER`. When it's set, Blinka opens the MCP
 
       RuntimeError: BLINKA_MCP2221_SERIAL_NUMBER is NOT-A-SERIAL, but no MCP2221 board has that serial number. Found:
         MCP2221, serial number (none)
-      A board with no serial number needs USB serial number reporting turned on in its flash chip settings first (for example with Microchip's MCP2221 Utility).
+      A board with no serial number needs USB serial number reporting turned on first: set bit 7 of chip settings byte 0 in its flash, with Microchip's MCP2221 Utility or by sending the chip's Write Flash Data command (0xB1) over HID.
 
 No serial number value is required if there is only one MCP2221 plugged in. This is the same behavior as before this change.
 
 ## Boards need serial number reporting turned on
 
-An MCP2221 only reports a USB serial number when serial number enumeration is turned on in its flash chip settings (bit 7 of chip settings byte 0, "CDC Serial Number Enumeration Enable"). It was off on the board I tested, which reported no serial number at all, so until it's turned on (for example with Microchip's MCP2221 Utility) this variable can't tell boards apart, and the error says so when it lists a board with no serial number. The serial number it reports comes from flash too, and I couldn't check whether boards ship with different ones.
+An MCP2221 only reports a USB serial number when serial number enumeration is turned on in its flash chip settings (bit 7 of chip settings byte 0, "CDC Serial Number Enumeration Enable"). It was off on the board I tested, which reported no serial number at all, so until it's turned on this variable can't tell boards apart, and the error says so when it lists a board with no serial number. It can be turned on with Microchip's MCP2221 Utility, or over HID with hidapi: read the chip settings (Read Flash Data, `0xB0 0x00`), write them back with bit 7 of the first byte set (Write Flash Data, `0xB1 0x00`), and reset the chip so it re-enumerates. For testing I used the HID commands; I didn't try the utility. The serial number it reports comes from flash too, and I couldn't check whether boards ship with different ones.
 
 ## Tested on macOS with one MCP2221
 
