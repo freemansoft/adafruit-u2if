@@ -1135,7 +1135,13 @@ Remove Phase 1's case 7 ("I2C unchanged"), which these replace.
 
 # Follow-up: two USB adapters of the same kind plugged in at once (separate Blinka PR)
 
-**Found 2026-12-03** by reading the code. Not tested, because only one board was available. Not part of this plan's phases. Covers u2if and the MCP2221.
+**Found 2026-12-03** by reading the code. Not part of this plan's phases. Covers u2if and the MCP2221.
+
+**Decision (2026-12-03): for u2if, fail instead of choosing.** The serial-number pairing and `BLINKA_U2IF_SERIAL_NUMBER` selection below were built and tested, then dropped for a smaller change. Blinka now raises an error if more than one board with the USB ID it's opening is plugged in. The error lists each board's product name and serial number. Branch `u2if-single-board`; PR draft `docs/superpowers/prs/2026-12-03-blinka-u2if-single-board-pr.md`.
+- **Why only the same USB ID:** that's the case where the HID device and serial port can land on different boards. A Blinka list of all u2if USB IDs was tried and dropped. The list already exists in platformdetect and in Blinka's board modules, and a third copy would drift.
+- **Mixed board types** (say a Pico and a KB2040): Blinka opens whichever type platformdetect picks, and it's the only board of that type, so HID and serial port match. Making the pick itself fail belongs in platformdetect, which owns the list (`chip.py` and `_rp2040_u2if_id()` in `board.py`). Not started.
+- **Tested on hardware:** with two Picos plus a KB2040, main's board type changed between runs, and in 3 of 5 Pico runs HID and the serial port were on different Picos. With the check, two Picos raise the error. A Pico plus a KB2040 opens in 6 of 6 runs, with the type changing between runs but HID and the serial port always on the same board. The KB2040 alone opens, with GPIO, SPI and NeoPixel working.
+- **The sections below** describe the dropped design and are kept for reference. The MCP2221 parts weren't pursued.
 
 ## The problem
 
@@ -1193,6 +1199,8 @@ It uses only HID, so it has no serial-port pairing problem.
 ## Proposed fix
 
 The fix is Blinka-only, in two steps. Step 1 is the low-impact, high-value part and can go on its own.
+
+**Superseded 2026-12-03** by the single-board check (see the decision at the top of this section). The priority note below is kept for reference.
 
 **Priority (decided 2026-12-03): Step 1's u2if part is the highest-priority follow-up in this plan.** That part is opening the serial port with the same USB serial number as the HID device.
 - It's the smallest change and removes the worst failure: HID commands going to one board while stream data goes to another.
