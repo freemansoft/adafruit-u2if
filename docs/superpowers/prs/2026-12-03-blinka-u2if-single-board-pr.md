@@ -15,7 +15,7 @@ This PR adds `BLINKA_U2IF_SERIAL_NUMBER`. When more than one board with the USB 
         U2IF, serial number 0xE6616407E353672D
         U2IF, serial number 0xE660D05113227730
 
-With one board of that USB ID and the variable unset, nothing changes.
+No serial number value is required if there is only one board with the found USB ID. This is the same behavior as before this change.
 
 Still broken: with different board types plugged in, which type Blinka uses depends on which u2if device the system lists first, and that changes between runs. Only boards of that type are checked against the variable. With two Picos and a KB2040 and the variable naming a Pico, one run opens that Pico and the next raises an error because the KB2040 was picked and it didn't have the requested serial number. Blinka can't fix this on its own: platformdetect chooses the board module before `open()` runs, and the u2if USB IDs exist in platformdetect only inside its detection code (`chip.py` and `_rp2040_u2if_id()` in `board.py`), not as a list Blinka could use. Copying them into Blinka would let the two drift apart. Fixing it needs platformdetect to count all u2if devices before it chooses.
 
