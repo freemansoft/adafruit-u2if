@@ -5,7 +5,7 @@
 **Relation to #1167 (SPI streaming):** merges cleanly with it in either order (checked 2026-12-03). With only one board of the USB ID allowed, #1167's first-match serial port is always the right one, so no follow-up change is needed there.
 
 ```markdown
-With two u2if boards of the same type plugged in, Blinka opens the first HID device and the first serial port with that USB ID. Which board comes first can change between runs, and the two can be on different boards, so NeoPixel data goes to the wrong one.
+With two u2if boards of the same type plugged in, Blinka opens the first HID device with that USB ID and, separately, the first USB serial (CDC) port with that USB ID. The HID device and the CDC port can be on different boards, so commands go to one board and NeoPixel data to the other. Even when they're on the same board, you have no control over which board Blinka uses: it's whichever the system lists first, and that changes between runs.
 
 This makes `open()` raise an error when more than one board with the USB ID it's opening is plugged in. The error lists each board's product name and serial number:
 
