@@ -1,6 +1,6 @@
 **Title:** u2if: choose by serial number when boards share a USB ID
 
-**Repo:** adafruit/Adafruit_Blinka, `--head freemansoft:u2if-single-board` (`5bc79e8`, needs a force-push over the earlier `f553cae`)
+**Repo:** adafruit/Adafruit_Blinka, `--head freemansoft:u2if-single-board` (`d4838d3`; PR adafruit/Adafruit_Blinka#1168)
 
 **Relation to #1167 (SPI streaming):** merges cleanly in either order (checked 2026-12-03). But #1167's `_open_serial()` picks the first serial port with the USB ID. With a board chosen by `BLINKA_U2IF_SERIAL_NUMBER`, streamed SPI writes could then go to the other board. Whichever PR merges second should add the same serial-number check to `_open_serial()` that this PR adds to `neopixel_write()`.
 
