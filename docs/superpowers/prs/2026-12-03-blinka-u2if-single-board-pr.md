@@ -7,6 +7,8 @@
 ```markdown
 With two u2if boards of the same type plugged in, Blinka opens the first HID device with that USB ID and, separately, the first USB serial (CDC) port with that USB ID. The HID device and the CDC port can be on different boards, so commands go to one board and NeoPixel data to the other. Even when they're on the same board, you have no control over which board Blinka uses: it's whichever the system lists first, and that changes between runs.
 
+## This change
+
 This PR adds `BLINKA_U2IF_SERIAL_NUMBER`. When more than one board with the USB ID being opened is plugged in:
 - if it's set, Blinka opens the board with that serial number (case and a leading `0x` don't matter). The reopen after the startup reset and the NeoPixel serial port use the same serial number, so everything stays on that board;
 - if it isn't set, or no board has that serial number, Blinka raises an error listing the boards:
