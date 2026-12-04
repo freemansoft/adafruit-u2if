@@ -17,9 +17,12 @@ This PR adds `BLINKA_U2IF_SERIAL_NUMBER`. When more than one board with the USB 
 
 No serial number value is required if there is only one board with the found USB ID. This is the same behavior as before this change.
 
-Still broken: with different board types plugged in, which type Blinka uses depends on which u2if device the system lists first, and that changes between runs. Only boards of that type are checked against the variable. With two Picos and a KB2040 and the variable naming a Pico, one run opens that Pico and the next raises an error because the KB2040 was picked and it didn't have the requested serial number. Blinka can't fix this on its own: platformdetect chooses the board module before `open()` runs, and the u2if USB IDs exist in platformdetect only inside its detection code (`chip.py` and `_rp2040_u2if_id()` in `board.py`), not as a list Blinka could use. Copying them into Blinka would let the two drift apart. Fixing it needs platformdetect to count all u2if devices before it chooses.
+## Still broken
 
-Tested on macOS with two Picos and a KB2040:
+With different board types plugged in, which type Blinka uses depends on which u2if device the system lists first, and that changes between runs. Only boards of that type are checked against the variable. With two Picos and a KB2040 and the variable naming a Pico, one run opens that Pico and the next raises an error because the KB2040 was picked and it didn't have the requested serial number. Blinka can't fix this on its own: platformdetect chooses the board module before `open()` runs, and the u2if USB IDs exist in platformdetect only inside its detection code (`chip.py` and `_rp2040_u2if_id()` in `board.py`), not as a list Blinka could use. Copying them into Blinka would let the two drift apart. Fixing it needs platformdetect to count all u2if devices before it chooses.
+
+## Tested on macOS with two Picos and a KB2040
+
 - main: the HID device and serial port were on different Picos in 3 of 5 runs that loaded the Pico board.
 - Pico board, variable unset: the error above.
 - Pico board, variable set to each Pico (including lower case without `0x`): that board was opened, was still the board after the reset, and its own serial port was used. A streamed SPI write through that port completed, which only happens when HID and serial port are on the same board.
@@ -28,7 +31,9 @@ Tested on macOS with two Picos and a KB2040:
 - Variable naming a Pico, no `BLINKA_FORCEBOARD`: 3 runs opened that Pico; 1 picked the KB2040 and raised the error.
 - New unit tests, added to CI's test list.
 
-Workaround for mixed board types: set `BLINKA_FORCEBOARD` to the board ID of the type you want, from platformdetect's `constants/boards.py` (for example `PICO_U2IF` or `KB2040_U2IF`). platformdetect then skips detection and Blinka loads that board's module, so the type no longer depends on which board the system lists first. Combined with this PR:
+## Workaround for mixed board types
+
+Set `BLINKA_FORCEBOARD` to the board ID of the type you want, from platformdetect's `constants/boards.py` (for example `PICO_U2IF` or `KB2040_U2IF`). platformdetect then skips detection and Blinka loads that board's module, so the type no longer depends on which board the system lists first. Combined with this PR:
 
     BLINKA_U2IF=1 BLINKA_FORCEBOARD=PICO_U2IF BLINKA_U2IF_SERIAL_NUMBER=0xE660D05113227730 python3 my_script.py
 
