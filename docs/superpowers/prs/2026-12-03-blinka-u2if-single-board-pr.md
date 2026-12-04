@@ -17,7 +17,7 @@ This PR adds `BLINKA_U2IF_SERIAL_NUMBER`. When more than one board with the USB 
 
 With one board of that USB ID and the variable unset, nothing changes.
 
-Still broken: with different board types plugged in, which type Blinka uses depends on which u2if device the system lists first, and that changes between runs. Only boards of that type are checked against the variable. With two Picos and a KB2040 and the variable naming a Pico, one run opens that Pico and the next raises an error because the KB2040 was picked and it didn't have the requested serial number. `BLINKA_FORCEBOARD` works around it. Blinka can't fix this on its own: platformdetect chooses the board module before `open()` runs, and the u2if USB IDs exist in platformdetect only inside its detection code (`chip.py` and `_rp2040_u2if_id()` in `board.py`), not as a list Blinka could use. Copying them into Blinka would let the two drift apart. Fixing it needs platformdetect to count all u2if devices before it chooses.
+Still broken: with different board types plugged in, which type Blinka uses depends on which u2if device the system lists first, and that changes between runs. Only boards of that type are checked against the variable. With two Picos and a KB2040 and the variable naming a Pico, one run opens that Pico and the next raises an error because the KB2040 was picked and it didn't have the requested serial number. Blinka can't fix this on its own: platformdetect chooses the board module before `open()` runs, and the u2if USB IDs exist in platformdetect only inside its detection code (`chip.py` and `_rp2040_u2if_id()` in `board.py`), not as a list Blinka could use. Copying them into Blinka would let the two drift apart. Fixing it needs platformdetect to count all u2if devices before it chooses.
 
 Tested on macOS with two Picos and a KB2040:
 - main: the HID device and serial port were on different Picos in 3 of 5 runs that loaded the Pico board.
@@ -27,4 +27,10 @@ Tested on macOS with two Picos and a KB2040:
 - KB2040 board, variable set to it: the onboard NeoPixel worked.
 - Variable naming a Pico, no `BLINKA_FORCEBOARD`: 3 runs opened that Pico; 1 picked the KB2040 and raised the error.
 - New unit tests, added to CI's test list.
+
+Workaround for mixed board types: set `BLINKA_FORCEBOARD` to the board ID of the type you want, from platformdetect's `constants/boards.py` (for example `PICO_U2IF` or `KB2040_U2IF`). platformdetect then skips detection and Blinka loads that board's module, so the type no longer depends on which board the system lists first. Combined with this PR:
+
+    BLINKA_U2IF=1 BLINKA_FORCEBOARD=PICO_U2IF BLINKA_U2IF_SERIAL_NUMBER=0xE660D05113227730 python3 my_script.py
+
+always opens that Pico, even with a KB2040 plugged in. platformdetect doesn't check the forced value against the hardware, so forcing a type that isn't plugged in fails later, when Blinka opens the board.
 ```
