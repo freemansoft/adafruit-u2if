@@ -1,6 +1,6 @@
 **Title:** mcp2221: choose by serial number when more than one is plugged in
 
-**Repo:** adafruit/Adafruit_Blinka, `--head freemansoft:mcp2221-serial-number` (`4000291`, not pushed yet)
+**Repo:** adafruit/Adafruit_Blinka, `--head freemansoft:mcp2221-serial-number` (`14c5fd9`, not pushed yet)
 
 **Relation to #1167 and #1168:** merges cleanly with both (checked 2026-12-04). No other open PR touches the MCP2221 driver.
 
