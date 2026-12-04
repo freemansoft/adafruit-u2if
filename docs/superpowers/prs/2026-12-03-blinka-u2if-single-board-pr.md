@@ -22,7 +22,9 @@ With this PR, `import board` raised this error every time, listing all three boa
       KB2040_U2IF (239a:0105), serial number 0xDF63C85747231D25
       PICO_U2IF (cafe:4005), serial number 0xE660D05113227730
 
+With only the KB2040 plugged in, `import board` opened it as before, and GPIO, an SPI write and the onboard NeoPixel worked.
+
 New unit tests, added to CI's test list.
 
-Not tested on Linux or Windows, or with one board after this change.
+Not tested on Linux or Windows.
 ```
