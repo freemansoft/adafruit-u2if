@@ -1,25 +1,30 @@
-**Title:** u2if: fail if more than one board of the same USB ID is plugged in
+**Title:** u2if: choose by serial number when boards share a USB ID
 
-**Repo:** adafruit/Adafruit_Blinka, `--head freemansoft:u2if-single-board` (pushed 2026-12-03, `f553cae`)
+**Repo:** adafruit/Adafruit_Blinka, `--head freemansoft:u2if-single-board` (`5bc79e8`, needs a force-push over the earlier `f553cae`)
 
-**Relation to #1167 (SPI streaming):** merges cleanly with it in either order (checked 2026-12-03). With only one board of the USB ID allowed, #1167's first-match serial port is always the right one, so no follow-up change is needed there.
+**Relation to #1167 (SPI streaming):** merges cleanly in either order (checked 2026-12-03). But #1167's `_open_serial()` picks the first serial port with the USB ID. With a board chosen by `BLINKA_U2IF_SERIAL_NUMBER`, streamed SPI writes could then go to the other board. Whichever PR merges second should add the same serial-number check to `_open_serial()` that this PR adds to `neopixel_write()`.
 
 ```markdown
 With two u2if boards of the same type plugged in, Blinka opens the first HID device with that USB ID and, separately, the first USB serial (CDC) port with that USB ID. The HID device and the CDC port can be on different boards, so commands go to one board and NeoPixel data to the other. Even when they're on the same board, you have no control over which board Blinka uses: it's whichever the system lists first, and that changes between runs.
 
-This makes `open()` raise an error when more than one board with the USB ID it's opening is plugged in. The error lists each board's product name and serial number:
+This PR adds `BLINKA_U2IF_SERIAL_NUMBER`. When more than one board with the USB ID being opened is plugged in:
+- if it's set, Blinka opens the board with that serial number (case and a leading `0x` don't matter). The reopen after the startup reset and the NeoPixel serial port use the same serial number, so everything stays on that board;
+- if it isn't set, or no board has that serial number, Blinka raises an error listing the boards:
 
-    RuntimeError: Found 2 u2if boards with USB ID cafe:4005. Blinka can only use one, so unplug the others:
-      U2IF, serial number 0xE660D05113227730
-      U2IF, serial number 0xE6616407E353672D
+      RuntimeError: Found 2 u2if boards with USB ID cafe:4005. Set BLINKA_U2IF_SERIAL_NUMBER to the serial number of the one to use:
+        U2IF, serial number 0xE6616407E353672D
+        U2IF, serial number 0xE660D05113227730
 
-With one board of that USB ID, nothing changes, even if boards of other types are plugged in.
+With one board of that USB ID and the variable unset, nothing changes.
 
-Still broken: with different board types plugged in, which type Blinka uses depends on which u2if device the system lists first, and that changes between runs. With two Picos and a KB2040, one run raises this error and the next opens the KB2040. Blinka can't fix this on its own. platformdetect chooses the board module before `open()` runs, and the list of u2if USB IDs lives in platformdetect (`chip.py` and `_rp2040_u2if_id()` in `board.py`). Copying that list into Blinka would let the two drift apart. Failing every time needs platformdetect to count all u2if devices before it chooses.
+Still broken: with different board types plugged in, which type Blinka uses depends on which u2if device the system lists first, and that changes between runs. Only boards of that type are checked against the variable. With two Picos and a KB2040 and the variable naming a Pico, one run opens that Pico and the next raises an error because the KB2040 was picked. `BLINKA_FORCEBOARD` works around it. Blinka can't fix this on its own: platformdetect chooses the board module before `open()` runs, and the u2if USB IDs exist in platformdetect only inside its detection code (`chip.py` and `_rp2040_u2if_id()` in `board.py`), not as a list Blinka could use. Copying them into Blinka would let the two drift apart. Fixing it needs platformdetect to count all u2if devices before it chooses.
 
 Tested on macOS with two Picos and a KB2040:
 - main: the HID device and serial port were on different Picos in 3 of 5 runs that loaded the Pico board.
-- This PR: runs that loaded the Pico board raised the error; runs that loaded the KB2040 opened it normally.
-- KB2040 alone: GPIO, SPI and the onboard NeoPixel work.
+- Pico board, variable unset: the error above.
+- Pico board, variable set to each Pico (including lower case without `0x`): that board was opened, was still the board after the reset, and its own serial port was used. A streamed SPI write through that port completed, which only happens when HID and serial port are on the same board.
+- Unknown serial number: an error listing both Picos.
+- KB2040 board, variable set to it: the onboard NeoPixel worked.
+- Variable naming a Pico, no `BLINKA_FORCEBOARD`: 3 runs opened that Pico; 1 picked the KB2040 and raised the error.
 - New unit tests, added to CI's test list.
 ```
